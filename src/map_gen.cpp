@@ -12,7 +12,9 @@ MapGen::MapGen(const Config& config) {
     std::vector<bool> has_elevator;
     has_elevator.resize(config.cols * config.rows);
     for (auto& [col, row] : config.elevators) {
-        has_elevator[idx(col, row)] = true;
+        if (col < config.cols && row < config.rows) {
+            has_elevator[idx(col, row)] = true;
+        }
     }
     // add 3D grid of nodes to graph
     std::vector<NodePtr> nodes;
@@ -40,11 +42,18 @@ MapGen::MapGen(const Config& config) {
     assert(nodes.size() == config.cols * config.rows * config.floors);
 
     // add elevator nodes to list
-    for (auto& [col, row] : config.elevators) {
-        auto ele = graph.findNode(Point{static_cast<float>(col), static_cast<float>(row), 0});
-        assert(ele);
-        ele->custom_data = (void*) 1;
-        elevators.emplace_back(ele);
+    if (config.floors > 0) {
+        for (auto& [col, row] : config.elevators) {
+            if (col >= config.cols || row >= config.rows) {
+                continue;
+            }
+            auto ele = graph.findNode(Point{static_cast<float>(col), static_cast<float>(row), 0});
+            assert(ele);
+            if (ele) {
+                ele->custom_data = (void*) 1;
+                elevators.emplace_back(ele);
+            }
+        }
     }
     // add edges to grid of nodes
     for (size_t flr = 0; flr < config.floors; ++flr) {

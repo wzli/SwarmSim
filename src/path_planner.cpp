@@ -37,6 +37,10 @@ PathSearch::Error MultiPathPlanner::plan(
     _path_sync.clearPaths();
     _path_planners.clear();
     _results.clear();
+    if (requests.empty()) {
+        return PathSearch::SUCCESS;
+    }
+
     // initialize path planners and set destination
     for (auto& req : requests) {
         _path_planners.emplace_back(req.config);
@@ -49,10 +53,11 @@ PathSearch::Error MultiPathPlanner::plan(
 
     // setup thread shared data
     _countdown = static_cast<int>(config.rounds * requests.size());
-    _requests = &requests[0];
+    _converged = false;
+    _requests = requests.data();
     _config = config;
-    // cannot have more threads than there are paths
-    _config.n_threads = std::min(config.n_threads, requests.size());
+    // ensure at least one thread and no more threads than there are paths
+    _config.n_threads = std::max<size_t>(1, std::min(config.n_threads, requests.size()));
 
     // spawn threads
     std::vector<std::thread> threads;
@@ -64,7 +69,10 @@ PathSearch::Error MultiPathPlanner::plan(
     for (auto& thread : threads) {
         thread.join();
     }
-    return static_cast<PathSearch::Error>(-_countdown);
+    if (_countdown < 0) {
+        return static_cast<PathSearch::Error>(-_countdown);
+    }
+    return _converged ? PathSearch::SUCCESS : PathSearch::ITERATIONS_REACHED;
 }
 
 void MultiPathPlanner::thread_loop(size_t idx) {
@@ -117,11 +125,13 @@ void MultiPathPlanner::thread_loop(size_t idx) {
                                 (!p.getPath().empty() &&
                                         _requests[path_idx].dst[0] == p.getPath().front().node)) &&
                             _results[path_idx].search_error == PathSearch::FALLBACK_DIVERTED &&
+                            p.getPath().size() > 1 &&
                             std::any_of(p.getPath().begin(), p.getPath().end() - 1,
                                     [&p](const Visit& visit) {
+                                        const auto& bids = visit.node->auction.getBids();
                                         return visit.node->state < Node::NO_PARKING &&
-                                               std::next(visit.node->auction.getBids().begin())
-                                                               ->second.bidder == p.getId();
+                                               bids.size() > 1 &&
+                                               std::next(bids.begin())->second.bidder == p.getId();
                                     })) {
                         p.getPathSearch().resetCostEstimates();
                         return false;
@@ -134,6 +144,7 @@ void MultiPathPlanner::thread_loop(size_t idx) {
                                    _config.allow_indefinite_block);
                 })) {
                 printf("graceful took %d\n", _countdown);
+                _converged = true;
                 _countdown = 0;
                 return;
             }

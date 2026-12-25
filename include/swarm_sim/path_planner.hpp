@@ -64,10 +64,11 @@ private:
     PathSync _path_sync;
     std::vector<PathPlanner> _path_planners;
     std::vector<Result> _results;
-    const Request* _requests;
+    const Request* _requests = nullptr;
     Config _config;
 
-    int _countdown;
+    int _countdown = 0;
+    bool _converged = false;
     std::shared_mutex _shared_mutex;
 };
 

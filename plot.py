@@ -99,7 +99,7 @@ def plot_stage(data):
     # extract elevator entries
     elevators = data[data[:, COL_TYPE] == TYPE_ELEVATOR]
     # each floor has it's own plot figure
-    for floor, ax in enumerate(axes):
+    for floor, ax in zip(floors, axes):
         # extract only entries corresponding the current floor
         floor_data = data[data[:, COL_Z] == floor]
         # extract location of bins on current floor

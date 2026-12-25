@@ -55,6 +55,10 @@ BinRouter::Error BinRouter::solve(const std::vector<BinRequest>& requests, const
     generateTraversalOrder(order, _bin_path_planner.getPathSync());
 
     // generate bin paths by processing one chunk of the traversal at a time
+    if (_map.bots.empty() && !order.empty()) {
+        fclose(fp);
+        return GENERATE_ROBOT_PATHS_FAIL;
+    }
     for (auto cur = order.cbegin(); cur != order.cend();) {
         auto bin_idx = cur;
         saveEntities(fp, stage);
@@ -92,8 +96,8 @@ BinRouter::Error BinRouter::generateRobotPaths(std::vector<int>::const_iterator&
     // build destination candidates vector
     Nodes dst_candidates;
     std::unordered_map<NodePtr, std::pair<int, NodePtr>> dst_map;
-    for (const auto order_begin = order_cur;
-            order_cur != order_begin + _map.bots.size() && order_cur != order_end; ++order_cur) {
+    for (size_t count = 0; count < _map.bots.size() && order_cur != order_end;
+            ++count, ++order_cur) {
         printf("%d, ", *order_cur);
         auto& bin_path =
                 _bin_path_planner.getPathSync().getPaths().at(std::to_string(*order_cur)).path;
@@ -106,18 +110,18 @@ BinRouter::Error BinRouter::generateRobotPaths(std::vector<int>::const_iterator&
     puts("end");
 
     // build robot path requests
+    float fallback_cost = _config.fallback_cost;
+    // need to lower fallback costs and increase price increment when there are less
+    // destinations than robots otherwise they keep competing until out of iterations
+    if (dst_candidates.size() < _map.bots.size()) {
+        fallback_cost /= 5;
+        path_search_config.price_increment *= 10;
+    }
     _path_requests.clear();
     for (size_t i = 0; i < _map.bots.size(); ++i) {
         NodePtr robot_loc = robot_map.graph.findNode(_map.bots[i]->position);
         assert(robot_loc);
         path_search_config.agent_id = std::to_string(i);
-        float fallback_cost = _config.fallback_cost;
-        // need to lower fallback costs and increase price increment when there are less
-        // destinations than robots otherwise they keep competing until out of iterations
-        if (dst_candidates.size() < _map.bots.size()) {
-            fallback_cost /= 5;
-            path_search_config.price_increment *= 10;
-        }
         MultiPathPlanner::Request request{dst_candidates, FLT_MAX, path_search_config,
                 {{robot_loc}, _config.iterations, fallback_cost}};
         _path_requests.emplace_back(std::move(request));
@@ -128,15 +132,19 @@ BinRouter::Error BinRouter::generateRobotPaths(std::vector<int>::const_iterator&
 
     auto& path_sync = _robot_path_planner.getPathSync();
     auto& results = _robot_path_planner.getResults();
+    const auto& paths = path_sync.getPaths();
     for (size_t i = 0; i < results.size(); ++i) {
         // skip bins that don't move
-        auto& path = path_sync.getPaths().at(std::to_string(i)).path;
-        printf("robot id %ld search %d sync %d length %ld\n", i, results[i].search_error,
-                results[i].sync_error, path.size());
+        auto it = paths.find(std::to_string(i));
+        size_t len = it != paths.end() ? it->second.path.size() : 0;
+        printf("robot id %zu search %d sync %d length %zu\n", i, results[i].search_error,
+                results[i].sync_error, len);
         // return GENERATE_ROBOT_PATHS_FAIL;
-        if (results[i].search_error > PathSearch::FALLBACK_DIVERTED || results[i].sync_error) {
+        if (results[i].search_error > PathSearch::FALLBACK_DIVERTED || results[i].sync_error ||
+                it == paths.end()) {
             return GENERATE_ROBOT_PATHS_FAIL;
         }
+        auto& path = it->second.path;
         // move bin and robot to destination of bin
         if (results[i].search_error == PathSearch::SUCCESS) {
             auto [bin_id, bin_dst_node] = dst_map.at(path.back().node);
@@ -177,15 +185,23 @@ BinRouter::Error BinRouter::generateBinPaths(const std::vector<Nodes>& dst_vec) 
     _bin_path_planner.plan(_config.planner_config, _path_requests);
     auto& path_sync = _bin_path_planner.getPathSync();
     auto& results = _bin_path_planner.getResults();
+    const auto& paths = path_sync.getPaths();
     for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].search_error > PathSearch::FALLBACK_DIVERTED) {
+            return GENERATE_BIN_PATHS_FAIL;
+        }
+        auto it = paths.find(std::to_string(i));
+        if (it == paths.end()) {
+            return GENERATE_BIN_PATHS_FAIL;
+        }
         // skip bins that don't move
-        size_t len = path_sync.getPaths().at(std::to_string(i)).path.size();
+        size_t len = it->second.path.size();
         if ((dst_vec[i].empty() || dst_vec[i].front() == src_vec[i]) && len < 2) {
             continue;
         }
-        printf("id %ld search %d sync %d length %ld\n", i, results[i].search_error,
+        printf("id %zu search %d sync %d length %zu\n", i, results[i].search_error,
                 results[i].sync_error, len);
-        if (results[i].search_error > PathSearch::FALLBACK_DIVERTED || results[i].sync_error) {
+        if (results[i].sync_error) {
             return GENERATE_BIN_PATHS_FAIL;
         }
     }
@@ -196,17 +212,17 @@ void BinRouter::saveEntities(FILE* save_file, int stage) {
     assert(save_file);
     int id = 0;
     for (auto& ele : _map.elevators) {
-        fprintf(save_file, "%d, %u, %u, %f, %f, %f, %d\r\n", stage, ELEVATOR, id++,
+        fprintf(save_file, "%d, %d, %d, %f, %f, %f, %d\r\n", stage, ELEVATOR, id++,
                 ele->position.get<0>(), ele->position.get<1>(), ele->position.get<2>(), 0);
     }
     id = 0;
     for (auto& bin : _map.bins) {
-        fprintf(save_file, "%d, %u, %u, %f, %f, %f, %d\r\n", stage, BIN, id++,
+        fprintf(save_file, "%d, %d, %d, %f, %f, %f, %d\r\n", stage, BIN, id++,
                 bin->position.get<0>(), bin->position.get<1>(), bin->position.get<2>(), 0);
     }
     id = 0;
     for (auto& bot : _map.bots) {
-        fprintf(save_file, "%d, %u, %u, %f, %f, %f, %d\r\n", stage, ROBOT, id++,
+        fprintf(save_file, "%d, %d, %d, %f, %f, %f, %d\r\n", stage, ROBOT, id++,
                 bot->position.get<0>(), bot->position.get<1>(), bot->position.get<2>(), 0);
     }
 }
@@ -217,7 +233,7 @@ void BinRouter::savePath(int id, const Path& path, FILE* save_file, int stage, b
         // lambda to save a csv entry
         auto save_entry = [&](int z_offset) {
             float z = std::distance(bids.find(visit->price), bids.end()) - 1;
-            fprintf(save_file, "%d, %u, %d, %f, %f, %f, %f\r\n", stage, PATH, id,
+            fprintf(save_file, "%d, %d, %d, %f, %f, %f, %f\r\n", stage, PATH, id,
                     visit->node->position.get<0>(), visit->node->position.get<1>(),
                     (visit + z_offset)->node->position.get<2>(), under ? -0.25f - z : 0.25f + z);
         };
@@ -228,7 +244,7 @@ void BinRouter::savePath(int id, const Path& path, FILE* save_file, int stage, b
                 save_entry(-1);
             }
             // save entry if there is a next floor
-            if (visit < path.end()) {
+            if (std::next(visit) != path.end()) {
                 save_entry(1);
             }
         } else {
